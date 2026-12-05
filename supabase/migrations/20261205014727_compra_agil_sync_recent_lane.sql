@@ -272,7 +272,7 @@ begin
     p_window_to, p_items, p_date_mode = 'chile_wall_z'
   );
 end $$;
-revoke all on function public.compra_agil_sync_commit_page(text, smallint, uuid, integer, integer, boolean, timestamptz, jsonb, boolean) from public, anon, authenticated;
-grant execute on function public.compra_agil_sync_commit_page(text, smallint, uuid, integer, integer, boolean, timestamptz, jsonb, boolean) to service_role;
+-- Callers must enter through the mode-checking wrapper; the base RPC is an internal definer helper.
+revoke all on function public.compra_agil_sync_commit_page(text, smallint, uuid, integer, integer, boolean, timestamptz, jsonb, boolean) from public, anon, authenticated, service_role;
 revoke all on function public.compra_agil_sync_commit_page_with_mode(text, smallint, uuid, integer, integer, boolean, timestamptz, jsonb, text) from public, anon, authenticated;
 grant execute on function public.compra_agil_sync_commit_page_with_mode(text, smallint, uuid, integer, integer, boolean, timestamptz, jsonb, text) to service_role;
