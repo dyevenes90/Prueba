@@ -24,6 +24,7 @@ alter table public.compra_agil_oportunidades enable row level security;
 \ir ../migrations/20261123000100_compra_agil_sync_priority_checkpoints.sql
 \ir ../migrations/20261123000200_compra_agil_sync_atomic_commit.sql
 \ir ../migrations/20261123000300_compra_agil_sync_checkpoint_date_mode.sql
+\ir ../migrations/20261205014727_compra_agil_sync_recent_lane.sql
 update public.compra_agil_sync_state set window_from='2026-11-09T00:00:00Z',window_to='2026-11-18T00:00:00Z',next_page=31,total_pages=99 where region_id=9;
 update public.compra_agil_sync_priority_state set window_from='2026-11-23T00:00:00Z',window_to='2026-11-24T00:00:00Z',next_page=1,total_pages=4 where region_id=9;
 -- Repeat to verify safe reapplication without resetting either cursor.
@@ -31,13 +32,16 @@ update public.compra_agil_sync_priority_state set window_from='2026-11-23T00:00:
 \ir ../migrations/20261123000100_compra_agil_sync_priority_checkpoints.sql
 \ir ../migrations/20261123000200_compra_agil_sync_atomic_commit.sql
 \ir ../migrations/20261123000300_compra_agil_sync_checkpoint_date_mode.sql
+\ir ../migrations/20261205014727_compra_agil_sync_recent_lane.sql
 do $$ begin
   if (select next_page from public.compra_agil_sync_state where region_id=9) <> 31
      or (select window_to from public.compra_agil_sync_state where region_id=9) <> '2026-11-18T00:00:00Z'
      or (select next_page from public.compra_agil_sync_priority_state where region_id=9) <> 1
      or (select window_to from public.compra_agil_sync_priority_state where region_id=9) <> '2026-11-24T00:00:00Z'
      or (select date_mode from public.compra_agil_sync_state where region_id=9) <> 'strict_utc'
-     or (select date_mode from public.compra_agil_sync_priority_state where region_id=9) <> 'strict_utc' then
+     or (select date_mode from public.compra_agil_sync_priority_state where region_id=9) <> 'strict_utc'
+     or (select window_from from public.compra_agil_sync_recent_state where region_id=9) is not null
+     or (select next_page from public.compra_agil_sync_recent_state where region_id=9) <> 1 then
     raise exception 'Reaplicar migraciones reinició un checkpoint';
   end if;
 end $$;
@@ -54,6 +58,7 @@ begin
   if not (select relrowsecurity from pg_class where oid = 'public.compra_agil_sync_state'::regclass)
      or not (select relrowsecurity from pg_class where oid = 'public.compra_agil_sync_priority_state'::regclass)
      or not (select relrowsecurity from pg_class where oid = 'public.compra_agil_sync_observations'::regclass)
+     or not (select relrowsecurity from pg_class where oid = 'public.compra_agil_sync_recent_state'::regclass)
      or not (select relrowsecurity from pg_class where oid = 'public.compra_agil_oportunidades'::regclass) then
     raise exception 'RLS no está activado en todas las tablas del fixture';
   end if;
@@ -70,6 +75,11 @@ begin
      or has_table_privilege('authenticated', 'public.compra_agil_sync_priority_state', 'select') then
     raise exception 'Un rol público puede leer checkpoints';
   end if;
+  if has_table_privilege('anon', 'public.compra_agil_sync_recent_state', 'select')
+     or has_table_privilege('authenticated', 'public.compra_agil_sync_recent_state', 'select')
+     or not has_table_privilege('service_role', 'public.compra_agil_sync_recent_state', 'update') then
+    raise exception 'Permisos del carril reciente no coinciden con el modelo privado';
+  end if;
 
   update public.compra_agil_sync_state set
     lock_token = v_token, lock_until = clock_timestamp() + interval '5 minutes',
@@ -78,6 +88,10 @@ begin
   update public.compra_agil_sync_priority_state set
     lock_token = v_token, window_from = '2026-11-23T00:00:00Z', window_to = v_window_to, next_page = 1, total_pages = 4
     , date_mode = 'chile_wall_z'
+  where region_id = 9;
+  update public.compra_agil_sync_recent_state set
+    lock_token = v_token, window_from = '2026-11-25T00:00:00Z', window_to = '2026-11-26T00:00:00Z', next_page = 1, total_pages = 2,
+    date_mode = 'strict_utc'
   where region_id = 9;
 
   select public.compra_agil_sync_commit_page('priority', 9::smallint, v_token, 1, 4, false, v_window_to,
@@ -88,6 +102,15 @@ begin
   select * into v_priority from public.compra_agil_sync_priority_state where region_id = 9;
   if v_historical.next_page <> 31 or v_historical.window_to <> '2026-11-18T00:00:00Z' or v_priority.next_page <> 2 then
     raise exception 'La página prioritaria alteró/ignoró los checkpoints separados';
+  end if;
+  perform public.compra_agil_sync_commit_page_with_mode('recent', 9::smallint, v_token, 1, 2, false, '2026-11-26T00:00:00Z',
+    '[{"codigo":"666-1-COT26","nombre":"Carril reciente independiente","estado":{"codigo":"publicada"},"institucion":{"region":9,"nombre_region":"Región de La Araucanía"},"fechas":{"fecha_publicacion":"2026-11-25 10:00","fecha_ultimo_cambio":"2026-11-25T10:30:00Z","fecha_cierre":"2026-11-27 10:00"},"montos":{"monto_disponible_clp":200}}]'::jsonb,'strict_utc');
+  if (select next_page from public.compra_agil_sync_recent_state where region_id=9) <> 2
+     or (select window_to from public.compra_agil_sync_recent_state where region_id=9) <> '2026-11-26T00:00:00Z'
+     or (select next_page from public.compra_agil_sync_priority_state where region_id=9) <> 2
+     or (select window_to from public.compra_agil_sync_priority_state where region_id=9) <> '2026-11-24T00:00:00Z'
+     or (select next_page from public.compra_agil_sync_state where region_id=9) <> 31 then
+    raise exception 'Carril reciente alteró un checkpoint prioritario o histórico existente';
   end if;
   v_failed := false;
   begin

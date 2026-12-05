@@ -5,6 +5,12 @@ const MAX_REQUESTS = 4;
 export const MANUAL_ONE_PAGE_REQUEST_LIMIT = 1;
 const REGIONS: Record<number, string> = { 9: "Región de La Araucanía", 14: "Región de Los Ríos" };
 
+export function getPriorityLaneStorage(lane: "legacy" | "recent" = "recent") {
+  return lane === "recent"
+    ? { table: "compra_agil_sync_recent_state", rpcFlow: "recent" as const }
+    : { table: "compra_agil_sync_priority_state", rpcFlow: "priority" as const };
+}
+
 export function getPriorityRunLimits(regionCount: number, onePageManual = false, scheduled = false) {
   if (onePageManual && scheduled) throw new Error("La prueba manual de una página no admite ejecución programada");
   if (onePageManual) return { requests: MANUAL_ONE_PAGE_REQUEST_LIMIT, pagesPerRegion: 1 };
@@ -16,8 +22,9 @@ export function priorityCheckpointHasSuccessfulPage(checkpoint: Pick<Checkpoint,
   return Boolean(checkpoint.cursor_success) || Boolean(checkpoint.window_from && checkpoint.window_to && Number(checkpoint.next_page) > 1);
 }
 
-export async function runPrioritySync(options: { db: Db; ticket: string; regions: number[]; bootstrapFrom: string | null; bootstrapWindowHours?: number | null; scheduled: boolean; onePageManual?: boolean; dateMode?: ApiDateMode; fetchPage?: (url: URL, ticket: string) => Promise<Response> }) {
+export async function runPrioritySync(options: { db: Db; ticket: string; regions: number[]; bootstrapFrom: string | null; bootstrapWindowHours?: number | null; scheduled: boolean; onePageManual?: boolean; lane?: "legacy" | "recent"; dateMode?: ApiDateMode; fetchPage?: (url: URL, ticket: string) => Promise<Response> }) {
   const { db, ticket, bootstrapFrom, scheduled } = options;
+  const lane = getPriorityLaneStorage(options.lane ?? "recent");
   const onePageManual = options.onePageManual === true;
   if (onePageManual && scheduled) return { error: "La prueba manual de una página no admite ejecución programada" };
   const regions = onePageManual ? [9] : scheduled ? [9, 14] : [...new Set(options.regions)];
@@ -34,7 +41,7 @@ export async function runPrioritySync(options: { db: Db; ticket: string; regions
       continue;
     }
     const startedAt = new Date().toISOString();
-    const stateResult = await db.from("compra_agil_sync_priority_state")
+    const stateResult = await db.from(lane.table)
       .select("region_id, cursor_success, window_from, window_to, next_page, total_pages, last_attempt_at, date_mode")
       .eq("region_id", regionId).maybeSingle();
     if (stateResult.error || !stateResult.data) return { error: "Falta aplicar y verificar la migración de checkpoints prioritarios" };
@@ -62,19 +69,19 @@ export async function runPrioritySync(options: { db: Db; ticket: string; regions
     };
     const assertOwnedLease = async (timestamp: string) => {
       if (!await assertLease(timestamp)) return false;
-      const owner = await db.from("compra_agil_sync_priority_state")
+      const owner = await db.from(lane.table)
         .select("lock_token").eq("region_id", regionId).maybeSingle();
       return !owner.error && owner.data?.lock_token === runId;
     };
     const repository: PrioritySyncRepository = {
       readCheckpoint: async () => {
-        const result = await db.from("compra_agil_sync_priority_state").select("region_id, cursor_success, window_from, window_to, next_page, total_pages, last_attempt_at, date_mode").eq("region_id", regionId).single();
+        const result = await db.from(lane.table).select("region_id, cursor_success, window_from, window_to, next_page, total_pages, last_attempt_at, date_mode").eq("region_id", regionId).single();
         if (result.error || !result.data) throw new Error("No se pudo leer el checkpoint prioritario");
         return result.data as Checkpoint;
       },
       acquireRegionLock: async (_id, ownerRunId, timestamp) => {
         if (!await assertLease(timestamp)) return false;
-        const claim = await db.from("compra_agil_sync_priority_state")
+        const claim = await db.from(lane.table)
           .update({ lock_token: ownerRunId, updated_at: timestamp })
           .eq("region_id", regionId).select("region_id").maybeSingle();
         return !claim.error && Boolean(claim.data);
@@ -84,12 +91,12 @@ export async function runPrioritySync(options: { db: Db; ticket: string; regions
       },
       startWindow: async (_id, from, to, _run, timestamp, dateMode) => {
         if (!await assertLease(timestamp)) throw new Error("Se perdió el bloqueo regional antes de iniciar la ventana");
-        const result = await db.from("compra_agil_sync_priority_state").update({ window_from: from, window_to: to, date_mode: dateMode, next_page: 1, total_pages: null, last_attempt_at: timestamp, last_error: null, updated_at: timestamp }).eq("region_id", regionId).eq("lock_token", runId).is("window_from", null).is("window_to", null).select("region_id").maybeSingle();
+        const result = await db.from(lane.table).update({ window_from: from, window_to: to, date_mode: dateMode, next_page: 1, total_pages: null, last_attempt_at: timestamp, last_error: null, updated_at: timestamp }).eq("region_id", regionId).eq("lock_token", runId).is("window_from", null).is("window_to", null).select("region_id").maybeSingle();
         if (result.error || !result.data) throw new Error("No se pudo guardar la ventana prioritaria");
       },
       commitPage: async (input: PageCommit) => {
         const { data, error } = await db.rpc("compra_agil_sync_commit_page_with_mode", {
-          p_flow: "priority",
+          p_flow: lane.rpcFlow,
           p_region_id: input.regionId,
           p_run_token: input.runId,
           p_page: input.page,
@@ -106,10 +113,10 @@ export async function runPrioritySync(options: { db: Db; ticket: string; regions
       },
       recordError: async (_id, error, timestamp) => {
         if (!await assertLease(timestamp)) return;
-        await db.from("compra_agil_sync_priority_state").update({ last_attempt_at: timestamp, last_error: error, updated_at: timestamp }).eq("region_id", regionId).eq("lock_token", runId);
+        await db.from(lane.table).update({ last_attempt_at: timestamp, last_error: error, updated_at: timestamp }).eq("region_id", regionId).eq("lock_token", runId);
       },
       releaseRegionLock: async () => {
-        await db.from("compra_agil_sync_priority_state").update({ lock_token: null, updated_at: new Date().toISOString() }).eq("region_id", regionId).eq("lock_token", runId);
+        await db.from(lane.table).update({ lock_token: null, updated_at: new Date().toISOString() }).eq("region_id", regionId).eq("lock_token", runId);
         await db.from("compra_agil_sync_state").update({ lock_until: new Date(0).toISOString(), lock_token: null, updated_at: new Date().toISOString() }).eq("region_id", regionId).eq("lock_token", runId);
       },
     };
@@ -146,5 +153,5 @@ export async function runPrioritySync(options: { db: Db; ticket: string; regions
     summaries.push({ ...result, nombre: REGIONS[regionId], checkpoint_final: checkpointFinal });
     await db.from("compra_agil_ejecuciones").update({ estado: result.estado, termino: new Date().toISOString(), oportunidades_encontradas: result.oportunidades_encontradas, oportunidades_nuevas: result.nuevas, error_detalle: result.error ?? (result.estado === "parcial_por_limite" ? "Límite por ejecución; checkpoint prioritario conservado" : null) }).eq("id", execution.data.id);
   }
-  return { sincronizacion: onePageManual ? "prueba_prioritaria_una_pagina" : "prioritaria", regiones: summaries, solicitudes_maximas_por_ejecucion: limits.requests, paginas_maximas_por_region: limits.pagesPerRegion, cuota_agotada: summaries.some((row) => row.estado === "cuota_agotada") };
+  return { sincronizacion: onePageManual ? "prueba_prioritaria_una_pagina" : lane.rpcFlow === "recent" ? "prioritaria_reciente" : "prioritaria_pendiente", regiones: summaries, solicitudes_maximas_por_ejecucion: limits.requests, paginas_maximas_por_region: limits.pagesPerRegion, cuota_agotada: summaries.some((row) => row.estado === "cuota_agotada") };
 }

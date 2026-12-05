@@ -1,4 +1,11 @@
-import { getPriorityRunLimits, MANUAL_ONE_PAGE_REQUEST_LIMIT, priorityCheckpointHasSuccessfulPage } from "./compra-agil-priority-service.ts";
+import { getPriorityLaneStorage, getPriorityRunLimits, MANUAL_ONE_PAGE_REQUEST_LIMIT, priorityCheckpointHasSuccessfulPage } from "./compra-agil-priority-service.ts";
+
+Deno.test("recent monitoring uses an independent state table and RPC flow, leaving the pending priority window as backfill", () => {
+  const recent = getPriorityLaneStorage("recent");
+  const legacy = getPriorityLaneStorage("legacy");
+  if (recent.table !== "compra_agil_sync_recent_state" || recent.rpcFlow !== "recent") throw new Error("recent flow is still coupled to the old priority checkpoint");
+  if (legacy.table !== "compra_agil_sync_priority_state" || legacy.rpcFlow !== "priority") throw new Error("legacy lane no longer maps to its original checkpoint and RPC flow");
+});
 
 Deno.test("manual one-page priority action has exactly one request and one page regardless of requested regions", () => {
   const limits = getPriorityRunLimits(2, true, false);

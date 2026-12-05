@@ -117,7 +117,7 @@ Deno.serve(withSupabase({ auth: "user" }, async (req, ctx) => {
 
   if (input.consulta === "resumen") {
     const now = new Date().toISOString();
-    const [allCount, regions, executions, lastSuccessResult, syncStateResult, partialResult, priorityStateResult] = await Promise.all([
+    const [allCount, regions, executions, syncStateResult, partialResult, priorityStateResult, recentStateResult] = await Promise.all([
       db.from("compra_agil_oportunidades").select("codigo", {
         count: "exact",
         head: true,
@@ -130,13 +130,12 @@ Deno.serve(withSupabase({ auth: "user" }, async (req, ctx) => {
       db.from("compra_agil_ejecuciones").select(
         "inicio, termino, estado, oportunidades_encontradas, oportunidades_nuevas, error_detalle",
       ).order("inicio", { ascending: false }).limit(5),
-      db.from("compra_agil_ejecuciones").select("termino").eq("estado", "completada").not("termino", "is", null).order("termino", { ascending: false }).limit(1).maybeSingle(),
       db.from("compra_agil_sync_state").select("region_id, cursor_success, window_from, window_to, next_page, total_pages, lock_until, last_success_at, last_attempt_at, last_error").order("last_attempt_at", { ascending: false, nullsFirst: false }).limit(16),
       db.from("compra_agil_ejecuciones").select("inicio, termino, estado, oportunidades_encontradas, oportunidades_nuevas, error_detalle").eq("estado", "parcial_por_limite").order("inicio", { ascending: false }).limit(1).maybeSingle(),
       db.from("compra_agil_sync_priority_state").select("region_id, cursor_success, window_from, window_to, next_page, total_pages, last_success_at, last_attempt_at, last_error").order("last_attempt_at", { ascending: false, nullsFirst: false }).limit(2),
+      db.from("compra_agil_sync_recent_state").select("region_id, cursor_success, window_from, window_to, next_page, total_pages, last_success_at, last_attempt_at, last_error").order("last_attempt_at", { ascending: false, nullsFirst: false }).limit(2),
     ]);
-    const error = allCount.error ?? regions.error ?? executions.error ??
-      lastSuccessResult.error;
+    const error = allCount.error ?? regions.error ?? executions.error;
     if (error) {
       return reply({ error: "No se pudo cargar el resumen comercial" }, 500);
     }
@@ -151,20 +150,19 @@ Deno.serve(withSupabase({ auth: "user" }, async (req, ctx) => {
     const nowMs = Date.now();
     const dateStatus = (row: Record<string, unknown>) => classifyOpportunity(row, nowMs);
     const opportunityRows = opportunityDates.rows;
-    const lastSuccessful = lastSuccessResult.data;
     const syncStates = syncStateResult.error ? [] : syncStateResult.data ?? [];
-    const latestCheckpointSuccess = syncStates.map((row) => row.last_success_at)
-      .filter((value): value is string => typeof value === "string")
-      .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
-    const latestPrioritySuccess = (priorityStateResult.error ? [] : priorityStateResult.data ?? [])
+    const latestPrioritySuccess = (recentStateResult.error ? [] : recentStateResult.data ?? [])
       .map((row) => row.last_success_at).filter((value): value is string => typeof value === "string")
       .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
-    const latestSuccessAt = [latestCheckpointSuccess, lastSuccessful?.termino ?? null, latestPrioritySuccess]
-      .filter((value): value is string => typeof value === "string")
-      .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null;
+    // Historical pages can refresh stored rows, but they do not establish current-market freshness.
+    // Report the latest recent-lane completion so a stalled old window cannot hide stale Radar data.
+    const latestSuccessAt = latestPrioritySuccess;
     const pendingCheckpoints = syncStates.filter((row) => row.window_from && row.window_to)
       .map((row) => ({ region_id: row.region_id, window_from: row.window_from, window_to: row.window_to, next_page: row.next_page, total_pages: row.total_pages, last_error: row.last_error }));
-    const priorityCheckpoints = priorityStateResult.error ? [] : (priorityStateResult.data ?? [])
+    const priorityCheckpoints = recentStateResult.error ? [] : (recentStateResult.data ?? [])
+      .filter((row) => row.window_from && row.window_to)
+      .map((row) => ({ region_id: row.region_id, window_from: row.window_from, window_to: row.window_to, next_page: row.next_page, total_pages: row.total_pages, last_error: row.last_error }));
+    const legacyPriorityBackfill = priorityStateResult.error ? [] : (priorityStateResult.data ?? [])
       .filter((row) => row.window_from && row.window_to)
       .map((row) => ({ region_id: row.region_id, window_from: row.window_from, window_to: row.window_to, next_page: row.next_page, total_pages: row.total_pages, last_error: row.last_error }));
     const inProgressCheckpoints = syncStates.filter((row) => row.lock_until && Date.parse(row.lock_until) > nowMs);
@@ -215,7 +213,10 @@ Deno.serve(withSupabase({ auth: "user" }, async (req, ctx) => {
       checkpoints_disponibles: !syncStateResult.error,
       regiones_pendientes: pendingCheckpoints,
       prioridad_regiones_pendientes: priorityCheckpoints,
-      prioridad_checkpoints_disponibles: !priorityStateResult.error,
+      prioridad_checkpoints_disponibles: !recentStateResult.error,
+      prioridad_legacy_regiones_pendientes: legacyPriorityBackfill,
+      prioridad_legacy_checkpoints_disponibles: !priorityStateResult.error,
+      prioridad_prueba_una_pagina_completa: (recentStateResult.data ?? []).some((row) => Number(row.region_id) === 9 && (Boolean(row.cursor_success) || Boolean(row.window_from && row.window_to && Number(row.next_page) > 1))),
       regiones_en_progreso: inProgressCheckpoints.map((row) => ({ region_id: row.region_id, lock_until: row.lock_until })),
       ejecucion_en_progreso: Boolean(inProgressCheckpoints.length || (executions.data?.[0]?.estado === "iniciada" && nowMs - Date.parse(String(executions.data[0].inicio)) < 5 * 60 * 1000)),
       paginas_pendientes: pendingCheckpoints.some((row) => row.total_pages == null) ? null : pendingCheckpoints.reduce((sum, row) => sum + Math.max(0, Number(row.total_pages) - Number(row.next_page) + 1), 0),

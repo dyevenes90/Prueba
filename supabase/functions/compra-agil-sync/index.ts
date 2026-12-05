@@ -197,9 +197,9 @@ Deno.serve(withSupabase({ auth: ["user", "secret:cron"], cors: { headers: corsHe
     const regions = onePageManual ? [9] : Array.isArray(requestBody.regiones) ? requestBody.regiones.map(Number) : [9, 14];
     if (requestBody.accion === "buscar_compras_nuevas") {
       const { priorityCheckpointHasSuccessfulPage } = await import("../_shared/compra-agil-priority-service.ts");
-      const checkpointResult = await ctx.supabaseAdmin.from("compra_agil_sync_priority_state")
+      const checkpointResult = await ctx.supabaseAdmin.from("compra_agil_sync_recent_state")
         .select("cursor_success, window_from, window_to, next_page").eq("region_id", 9).maybeSingle();
-      if (checkpointResult.error || !checkpointResult.data) return json({ error: "Falta el checkpoint prioritario; aplique primero las migraciones revisadas" }, 503);
+      if (checkpointResult.error || !checkpointResult.data) return json({ error: "Falta el checkpoint reciente; aplique primero las migraciones revisadas" }, 503);
       if (!priorityCheckpointHasSuccessfulPage(checkpointResult.data)) return json({ error: "Antes de la sincronización manual completa, ejecute la prueba limitada de una página para Araucanía" }, 409);
     }
     const requestedBootstrapFrom = typeof requestBody.cambio_desde === "string" && Number.isFinite(Date.parse(requestBody.cambio_desde))
